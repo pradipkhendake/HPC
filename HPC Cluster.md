@@ -2,7 +2,7 @@
 
 This guide covers configuring a dual-homed **BIND9 Split-Horizon DNS Server** (`head.param.com`) for the `param.com` HPC cluster on Ubuntu Linux.
 
-- **Internal View (`internal`)**: Provides full cluster hostname resolution, recursion, dynamic updates from DHCP, and reverse lookups for internal and DMZ subnets.
+- **Internal View (`internal`)**: Provides full cluster hostname resolution, recursion, optional dynamic updates from DHCP, and reverse lookups for internal and DMZ subnets.
 - **External View (`external`)**: Exposes only the public gateway/login endpoint (`login.param.com`), disables recursion, disables zone transfers, and blocks reverse lookups.
 
 ---
@@ -166,7 +166,7 @@ sudo nano /etc/bind/named.conf.options
 options {
     directory "/var/cache/bind";
 
-    // Listen on cluster interfaces
+    // Listen on cluster interfaces (add 192.168.110.128 if DMZ clients query it directly)
     listen-on { 192.168.100.128; 127.0.0.1; };
     listen-on-v6 { ::1; };
 
@@ -194,7 +194,7 @@ options {
 };
 ```
 
-> **Note:** If clients on the `192.168.110.0/24` subnet query the DNS server via `192.168.110.128`, add `192.168.110.128;` to the `listen-on` directive.
+> **Note:** On Ubuntu/Debian, `/etc/bind/named.conf` includes `named.conf.options` by default. If `named-checkconf` reports a duplicate `options` block, do not include `named.conf.options` again inside `named.conf.local`.
 
 ---
 
@@ -208,7 +208,6 @@ sudo nano /etc/bind/named.conf.local
 
 ```conf
 include "/etc/bind/named.conf.acl";
-include "/etc/bind/named.conf.options";
 
 // ============================================================
 // View 1: INTERNAL - Full cluster visibility
@@ -217,6 +216,7 @@ view "internal" {
     match-clients { "internal-network"; };
 
     // Allow recursion for internal clients
+    recursion yes;
     allow-recursion { "internal-network"; };
 
     // Internal forward zone with ALL records
@@ -225,8 +225,8 @@ view "internal" {
         file "/etc/bind/zones/internal/db.param.com.internal";
         allow-transfer { "trusted-servers"; };
         also-notify { 192.168.100.60; };
-        // Enable dynamic updates for compute nodes
-        allow-update { 192.168.100.30; }; // Only DHCP server IP
+        // Enable dynamic updates for compute nodes when DHCP DDNS is active
+        // allow-update { 192.168.100.30; };
     };
 
     // Internal reverse zones
@@ -250,33 +250,37 @@ view "external" {
     match-clients { "external-clients"; };
 
     // No recursion for external clients
+    recursion no;
     allow-recursion { none; };
 
     // External forward zone - Limited records only
     zone "param.com" IN {
         type master;
         file "/etc/bind/zones/external/db.param.com.external";
-        allow-transfer { none; }; // No external zone transfers
+        allow-transfer { none; };
     };
 
     // No external reverse lookups
-    // External clients cannot reverse-lookup internal IPs
 };
 ```
 
-> **Note:** On Ubuntu/Debian, `/etc/bind/named.conf` includes `named.conf.options` by default. If `named-checkconf` reports a duplicate `options` block, remove `include "/etc/bind/named.conf.options";` from `named.conf.local` (and ensure any default root zones in `named.conf.default-zones` are moved inside a `view` block).
+> **Note:** If `/etc/bind/named.conf` does not already include `named.conf.options`, add `include "/etc/bind/named.conf.options";` above the views. If `named-checkconf` warns about default zones outside views, move any zones from `named.conf.default-zones` inside a `view` block.
 
 ---
 
-## Step 7: Create Zone Directories & Forward Zone Files
-
-Create separate directories for internal and external zone files:
+## Step 7: Create Zone Directories & Set Permissions
 
 ```bash
 sudo mkdir -p /etc/bind/zones/internal /etc/bind/zones/external
+sudo chown -R root:bind /etc/bind/zones
+sudo chmod -R 750 /etc/bind/zones
 ```
 
-### 7.1 Internal Forward Zone (`db.param.com.internal`)
+---
+
+## Step 8: Create Forward Zone Files
+
+### 8.1 Internal Forward Zone (`/etc/bind/zones/internal/db.param.com.internal`)
 
 ```bash
 sudo nano /etc/bind/zones/internal/db.param.com.internal
@@ -285,7 +289,7 @@ sudo nano /etc/bind/zones/internal/db.param.com.internal
 ```dns
 $TTL 86400
 @       IN  SOA head.param.com. admin.param.com. (
-                2026122101 ; Serial
+                2026122201 ; Serial
                 3600       ; Refresh
                 1800       ; Retry
                 604800     ; Expire
@@ -312,15 +316,14 @@ storage IN  A   192.168.100.20
 compute-01  IN  A   192.168.100.101
 compute-02  IN  A   192.168.100.102
 compute-03  IN  A   192.168.100.103
-; ... continues for all compute nodes
 
-; Aliases (Optional)
+; Aliases
 cluster-head    IN  CNAME   @
 submit          IN  CNAME   login
 nfs             IN  CNAME   storage
 ```
 
-### 7.2 External Forward Zone (`db.param.com.external`)
+### 8.2 External Forward Zone (`/etc/bind/zones/external/db.param.com.external`)
 
 ```bash
 sudo nano /etc/bind/zones/external/db.param.com.external
@@ -329,7 +332,7 @@ sudo nano /etc/bind/zones/external/db.param.com.external
 ```dns
 $TTL 86400
 @       IN  SOA head.param.com. admin.param.com. (
-                2026122101 ; Serial
+                2026122201 ; Serial
                 3600       ; Refresh
                 1800       ; Retry
                 604800     ; Expire
@@ -338,8 +341,7 @@ $TTL 86400
 ; Name Servers (Public)
 @       IN  NS  head.param.com.
 
-; ---- Public Services Only ----
-; Login / Gateway - only exposed endpoint
+; Public Services Only
 login   IN  A       192.168.110.70
 submit  IN  CNAME   login
 www     IN  CNAME   login
@@ -347,14 +349,74 @@ www     IN  CNAME   login
 
 ---
 
-## Step 8: Validate Configuration & Restart BIND9
+## Step 9: Create Internal Reverse Zone Files
 
-Validate BIND9 syntax and zone files:
+### 9.1 Internal Cluster Reverse Zone (`/etc/bind/zones/internal/db.192.168.100.internal`)
+
+```bash
+sudo nano /etc/bind/zones/internal/db.192.168.100.internal
+```
+
+```dns
+$TTL 86400
+@       IN  SOA head.param.com. admin.param.com. (
+                2026122201 ; Serial
+                3600       ; Refresh
+                1800       ; Retry
+                604800     ; Expire
+                86400 )    ; Minimum
+
+; Name Servers
+@       IN  NS  head.param.com.
+
+; Head & Master Nodes
+128     IN  PTR head.param.com.
+50      IN  PTR master1.param.com.
+60      IN  PTR master2.param.com.
+
+; Storage
+20      IN  PTR storage.param.com.
+
+; Compute Nodes
+101     IN  PTR compute-01.param.com.
+102     IN  PTR compute-02.param.com.
+103     IN  PTR compute-03.param.com.
+```
+
+### 9.2 DMZ / Login Reverse Zone (`/etc/bind/zones/internal/db.192.168.110.internal`)
+
+```bash
+sudo nano /etc/bind/zones/internal/db.192.168.110.internal
+```
+
+```dns
+$TTL 86400
+@       IN  SOA head.param.com. admin.param.com. (
+                2026122201 ; Serial
+                3600       ; Refresh
+                1800       ; Retry
+                604800     ; Expire
+                86400 )    ; Minimum
+
+; Name Servers
+@       IN  NS  head.param.com.
+
+; Login Node
+70      IN  PTR login.param.com.
+```
+
+---
+
+## Step 10: Validate, Restart & Test BIND9
+
+Validate BIND9 syntax and all zone files:
 
 ```bash
 sudo named-checkconf
 sudo named-checkzone param.com /etc/bind/zones/internal/db.param.com.internal
 sudo named-checkzone param.com /etc/bind/zones/external/db.param.com.external
+sudo named-checkzone 100.168.192.in-addr.arpa /etc/bind/zones/internal/db.192.168.100.internal
+sudo named-checkzone 110.168.192.in-addr.arpa /etc/bind/zones/internal/db.192.168.110.internal
 ```
 
 Restart and enable the BIND9 service:
@@ -365,10 +427,12 @@ sudo systemctl enable named
 sudo systemctl status named
 ```
 
-Test internal DNS resolution:
+Test forward and reverse DNS resolution:
 
 ```bash
-dig @192.168.100.128 head.param.com
-dig @192.168.100.128 compute-01.param.com
-dig @192.168.100.128 nfs.param.com
+dig @192.168.100.128 head.param.com +short
+dig @192.168.100.128 compute-01.param.com +short
+dig @192.168.100.128 nfs.param.com +short
+dig @192.168.100.128 -x 192.168.100.101 +short
+dig @192.168.100.128 -x 192.168.110.70 +short
 ```
