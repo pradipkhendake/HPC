@@ -2,8 +2,8 @@
 
 This guide covers configuring a dual-homed **BIND9 Split-Horizon DNS Server** (`head.param.com`) for the `param.com` HPC cluster on Ubuntu Linux.
 
-- **Internal View (`internal`)**: Provides full cluster hostname resolution, recursion, optional dynamic updates from DHCP, and reverse lookups for internal and DMZ subnets.
-- **External View (`external`)**: Exposes only the public gateway/login endpoint (`login.param.com`), disables recursion, disables zone transfers, and blocks reverse lookups.
+- **Internal View (`internal`)**: Provides full cluster hostname resolution, recursion, dynamic updates from DHCP, and reverse lookups for internal and DMZ subnets.
+- **External View (`external`)**: Exposes only the public gateway/login endpoint (`login.param.com`) and external DNS interface (`head.param.com`), disables recursion, disables zone transfers, and blocks reverse lookups.
 
 ---
 
@@ -11,14 +11,14 @@ This guide covers configuring a dual-homed **BIND9 Split-Horizon DNS Server** (`
 
 | Interface | VMware Adapter | Mode | Network | Static IP | Role |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `ens33` | Network Adapter 1 (`VMnet8`) | NAT | `192.168.110.0/24` | `192.168.110.128/24` | DMZ / Login Network |
+| `ens33` | Network Adapter 1 (`VMnet8`) | NAT | `192.168.110.0/24` | `192.168.110.128/24` | External / DMZ / Login Network |
 | `ens37` | Network Adapter 2 (`VMnet1`) | Host-Only | `192.168.100.0/24` | `192.168.100.128/24` | Internal Cluster Network |
 
 ### Cluster Node IP Allocation (`param.com`)
 
 | Hostname | Alias (CNAME) | IP Address | Network |
 | :--- | :--- | :--- | :--- |
-| `head.param.com` | `cluster-head` | `192.168.100.128` | Internal Cluster |
+| `head.param.com` | `cluster-head` | `192.168.100.128` / `192.168.110.128` | Internal Cluster / External DMZ |
 | `storage.param.com` | `nfs` | `192.168.100.20` | Internal Cluster |
 | DHCP Server (DDNS) | — | `192.168.100.30` | Internal Cluster |
 | `master1.param.com` | — | `192.168.100.50` | Internal Cluster |
@@ -26,7 +26,7 @@ This guide covers configuring a dual-homed **BIND9 Split-Horizon DNS Server** (`
 | `compute-01.param.com` | — | `192.168.100.101` | Internal Cluster |
 | `compute-02.param.com` | — | `192.168.100.102` | Internal Cluster |
 | `compute-03.param.com` | — | `192.168.100.103` | Internal Cluster |
-| `login.param.com` | `submit`, `www` | `192.168.110.70` | DMZ / Login |
+| `login.param.com` | `submit`, `www` | `192.168.110.70` | External / DMZ / Login |
 
 ---
 
@@ -34,8 +34,8 @@ This guide covers configuring a dual-homed **BIND9 Split-Horizon DNS Server** (`
 
 1. Open **Edit → Virtual Network Editor** in VMware.
 2. Configure two virtual networks:
-   - **N/W 1 (`VMnet8` – NAT)**: Subnet `192.168.110.0/24` (Gateway: `192.168.110.2`)
-   - **N/W 2 (`VMnet1` – Host-Only)**: Subnet `192.168.100.0/24`
+   - **N/W 1 (`VMnet8` – NAT)**: Subnet `192.168.110.0/24` (Gateway: `192.168.110.2`) — External / DMZ
+   - **N/W 2 (`VMnet1` – Host-Only)**: Subnet `192.168.100.0/24` — Internal Cluster
 3. Attach both adapters to the DNS VM:
    - **Network Adapter**: Custom (`VMnet8`)
    - **Network Adapter 2**: Custom (`VMnet1`)
@@ -166,9 +166,9 @@ sudo nano /etc/bind/named.conf.options
 options {
     directory "/var/cache/bind";
 
-    // Listen on cluster interfaces (add 192.168.110.128 if DMZ clients query it directly)
-    listen-on { 192.168.100.128; 127.0.0.1; };
-    listen-on-v6 { ::1; };
+    // Listen on internal, external/DMZ, and loopback interfaces
+    listen-on { 192.168.100.128; 192.168.110.128; 127.0.0.1; };
+    listen-on-v6 { none; };
 
     // Default query handling (controlled by views)
     allow-query { any; };
@@ -194,8 +194,6 @@ options {
 };
 ```
 
-> **Note:** On Ubuntu/Debian, `/etc/bind/named.conf` includes `named.conf.options` by default. If `named-checkconf` reports a duplicate `options` block, do not include `named.conf.options` again inside `named.conf.local`.
-
 ---
 
 ## Step 6: Configure Split-Horizon Views (`named.conf.local`)
@@ -208,6 +206,7 @@ sudo nano /etc/bind/named.conf.local
 
 ```conf
 include "/etc/bind/named.conf.acl";
+// include "/etc/bind/named.conf.options"; // Already included in /etc/bind/named.conf
 
 // ============================================================
 // View 1: INTERNAL - Full cluster visibility
@@ -216,7 +215,6 @@ view "internal" {
     match-clients { "internal-network"; };
 
     // Allow recursion for internal clients
-    recursion yes;
     allow-recursion { "internal-network"; };
 
     // Internal forward zone with ALL records
@@ -225,8 +223,8 @@ view "internal" {
         file "/etc/bind/zones/internal/db.param.com.internal";
         allow-transfer { "trusted-servers"; };
         also-notify { 192.168.100.60; };
-        // Enable dynamic updates for compute nodes when DHCP DDNS is active
-        // allow-update { 192.168.100.30; };
+        // Enable dynamic updates for compute nodes
+        allow-update { 192.168.100.30; }; // Only DHCP server IP
     };
 
     // Internal reverse zones
@@ -250,25 +248,47 @@ view "external" {
     match-clients { "external-clients"; };
 
     // No recursion for external clients
-    recursion no;
     allow-recursion { none; };
 
     // External forward zone - Limited records only
     zone "param.com" IN {
         type master;
         file "/etc/bind/zones/external/db.param.com.external";
-        allow-transfer { none; };
+        allow-transfer { none; }; // No external transfer
     };
 
     // No external reverse lookups
+    // External clients cannot reverse-lookup internal IPs
 };
 ```
 
-> **Note:** If `/etc/bind/named.conf` does not already include `named.conf.options`, add `include "/etc/bind/named.conf.options";` above the views. If `named-checkconf` warns about default zones outside views, move any zones from `named.conf.default-zones` inside a `view` block.
+---
+
+## Step 7: Update Primary BIND Configuration (`named.conf`)
+
+Edit `/etc/bind/named.conf` to comment out root hints / default zones outside of `view` blocks:
+
+```bash
+sudo nano /etc/bind/named.conf
+```
+
+```conf
+// This is the primary configuration file for the BIND DNS server named.
+//
+// Please read /usr/share/doc/bind9/README.Debian for information on the
+// structure of BIND configuration files in Debian, *BEFORE* you customize
+// this configuration file.
+//
+// If you are just adding zones, please do that in /etc/bind/named.conf.local
+
+include "/etc/bind/named.conf.options";
+include "/etc/bind/named.conf.local";
+// include "/etc/bind/named.conf.root-hints";
+```
 
 ---
 
-## Step 7: Create Zone Directories & Set Permissions
+## Step 8: Create Zone Directories & Set Permissions
 
 ```bash
 sudo mkdir -p /etc/bind/zones/internal /etc/bind/zones/external
@@ -278,9 +298,9 @@ sudo chmod -R 750 /etc/bind/zones
 
 ---
 
-## Step 8: Create Forward Zone Files
+## Step 9: Create Forward Zone Files
 
-### 8.1 Internal Forward Zone (`/etc/bind/zones/internal/db.param.com.internal`)
+### 9.1 Internal Forward Zone (`/etc/bind/zones/internal/db.param.com.internal`)
 
 ```bash
 sudo nano /etc/bind/zones/internal/db.param.com.internal
@@ -317,13 +337,13 @@ compute-01  IN  A   192.168.100.101
 compute-02  IN  A   192.168.100.102
 compute-03  IN  A   192.168.100.103
 
-; Aliases
+; Aliases (Optional)
 cluster-head    IN  CNAME   @
 submit          IN  CNAME   login
 nfs             IN  CNAME   storage
 ```
 
-### 8.2 External Forward Zone (`/etc/bind/zones/external/db.param.com.external`)
+### 9.2 External Forward Zone (`/etc/bind/zones/external/db.param.com.external`)
 
 ```bash
 sudo nano /etc/bind/zones/external/db.param.com.external
@@ -340,8 +360,10 @@ $TTL 86400
 
 ; Name Servers (Public)
 @       IN  NS  head.param.com.
+head    IN  A   192.168.110.128
 
-; Public Services Only
+; ---- Public Services Only ----
+; Login / Gateway - only exposed endpoint
 login   IN  A       192.168.110.70
 submit  IN  CNAME   login
 www     IN  CNAME   login
@@ -349,9 +371,9 @@ www     IN  CNAME   login
 
 ---
 
-## Step 9: Create Internal Reverse Zone Files
+## Step 10: Create Internal Reverse Zone Files
 
-### 9.1 Internal Cluster Reverse Zone (`/etc/bind/zones/internal/db.192.168.100.internal`)
+### 10.1 Internal Cluster Reverse Zone (`/etc/bind/zones/internal/db.192.168.100.internal`)
 
 ```bash
 sudo nano /etc/bind/zones/internal/db.192.168.100.internal
@@ -366,7 +388,7 @@ $TTL 86400
                 604800     ; Expire
                 86400 )    ; Minimum
 
-; Name Servers
+; Name Server
 @       IN  NS  head.param.com.
 
 ; Head & Master Nodes
@@ -383,7 +405,7 @@ $TTL 86400
 103     IN  PTR compute-03.param.com.
 ```
 
-### 9.2 DMZ / Login Reverse Zone (`/etc/bind/zones/internal/db.192.168.110.internal`)
+### 10.2 DMZ / Login Reverse Zone (`/etc/bind/zones/internal/db.192.168.110.internal`)
 
 ```bash
 sudo nano /etc/bind/zones/internal/db.192.168.110.internal
@@ -398,8 +420,11 @@ $TTL 86400
                 604800     ; Expire
                 86400 )    ; Minimum
 
-; Name Servers
+; Name Server
 @       IN  NS  head.param.com.
+
+; Head / DMZ Interface
+128     IN  PTR head.param.com.
 
 ; Login Node
 70      IN  PTR login.param.com.
@@ -407,7 +432,7 @@ $TTL 86400
 
 ---
 
-## Step 10: Validate, Restart & Test BIND9
+## Step 11: Validate, Restart & Verify BIND9 Service
 
 Validate BIND9 syntax and all zone files:
 
@@ -419,20 +444,82 @@ sudo named-checkzone 100.168.192.in-addr.arpa /etc/bind/zones/internal/db.192.16
 sudo named-checkzone 110.168.192.in-addr.arpa /etc/bind/zones/internal/db.192.168.110.internal
 ```
 
-Restart and enable the BIND9 service:
+Restart, enable, and check the BIND9 service and listening port:
 
 ```bash
 sudo systemctl restart named
 sudo systemctl enable named
 sudo systemctl status named
+sudo lsof -i :53
 ```
 
-Test forward and reverse DNS resolution:
+---
+
+## Step 12: DNS Resolution Tests
+
+### 12.1 Internal Forward & Reverse DNS Tests
 
 ```bash
-dig @192.168.100.128 head.param.com +short
-dig @192.168.100.128 compute-01.param.com +short
-dig @192.168.100.128 nfs.param.com +short
-dig @192.168.100.128 -x 192.168.100.101 +short
-dig @192.168.100.128 -x 192.168.110.70 +short
+# Forward lookups (A records)
+dig @192.168.100.128 param.com
+dig @192.168.100.128 head.param.com
+dig @192.168.100.128 login.param.com
+dig @192.168.100.128 storage.param.com
+dig @192.168.100.128 master1.param.com
+dig @192.168.100.128 master2.param.com
+dig @192.168.100.128 compute-01.param.com
+dig @192.168.100.128 compute-02.param.com
+dig @192.168.100.128 compute-03.param.com
+
+# Reverse lookups (PTR records)
+dig @192.168.100.128 -x 192.168.110.128
+dig @192.168.100.128 -x 192.168.100.50
+dig @192.168.100.128 -x 192.168.100.60
+dig @192.168.100.128 -x 192.168.110.70
+dig @192.168.100.128 -x 192.168.100.20
+dig @192.168.100.128 -x 192.168.100.101
+dig @192.168.100.128 -x 192.168.100.102
+dig @192.168.100.128 -x 192.168.100.103
 ```
+
+Expected clean output:
+
+```text
+param.com            -> 192.168.100.128
+head.param.com       -> 192.168.100.128
+login.param.com      -> 192.168.110.70
+storage.param.com    -> 192.168.100.20
+master1.param.com    -> 192.168.100.50
+master2.param.com    -> 192.168.100.60
+compute-01.param.com -> 192.168.100.101
+compute-02.param.com -> 192.168.100.102
+compute-03.param.com -> 192.168.100.103
+
+192.168.110.128      -> head.param.com.
+192.168.100.50       -> master1.param.com.
+192.168.100.60       -> master2.param.com.
+192.168.110.70       -> login.param.com.
+192.168.100.20       -> storage.param.com.
+192.168.100.101      -> compute-01.param.com.
+192.168.100.102      -> compute-02.param.com.
+192.168.100.103      -> compute-03.param.com.
+```
+
+### 12.2 External Forward & Reverse DNS Tests
+
+```bash
+dig @192.168.110.128 master1.param.com
+dig @192.168.110.128 master2.param.com
+dig @192.168.110.128 compute-01.param.com
+dig @192.168.110.128 login.param.com
+dig @192.168.110.128 -x 192.168.100.101
+```
+
+---
+
+## Troubleshooting (Common Errors Fixed)
+
+| File | Error Fixed |
+| :--- | :--- |
+| `/etc/bind/named.conf.local` | Duplicate `options` block — removed/commented out the extra `include "/etc/bind/named.conf.options";` line. |
+| `/etc/bind/named.conf` | `default-zones` / `root-hints` conflict with `view` blocks — commented out `include "/etc/bind/named.conf.root-hints";` / `include "/etc/bind/named.conf.default-zones";` (or moved inside a `view`). |
