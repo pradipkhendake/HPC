@@ -147,4 +147,52 @@ curl -I [http://192.168.110.128:3000](http://192.168.110.128:3000)
 
 ### Step 7: Initial Web UI Login
 
-1. Open Firefox on `head.param.
+1. Open Firefox on `head.param.com` and navigate to:
+
+   ```text
+   [http://192.168.100.128:3000](http://192.168.100.128:3000)
+   ```
+
+2. Sign in with the default credentials:
+   - **Username**: `admin`
+   - **Password**: `admin`
+3. Set and confirm a new strong administrator password when prompted.
+
+### Step 8: Add Prometheus as a Data Source
+
+1. In the left sidebar, click **Connections → Add new connection** (or **Connections → Data sources → Add new data source**).
+2. Search for and select **Prometheus**, then click **Add new data source**.
+3. Under **Connection → Prometheus server URL**, enter:
+
+   ```text
+   [http://192.168.100.128:9090](http://192.168.100.128:9090)
+   ```
+
+4. Scroll to the bottom and click **Save & test**.
+
+**Verification:**
+
+- A green confirmation banner displays: `Successfully queried the Prometheus API.`
+- Under **Connections → Data sources**, `prometheus` (`http://192.168.100.128:9090`) is listed and marked **default**.
+
+---
+
+## 6. Import & Verify the Node Exporter Dashboard
+
+### Step 9: Import Dashboard ID `1860` (Node Exporter Full)
+
+1. In the left sidebar, click **Dashboards**.
+2. Click **New** (top-right) → **Import dashboard**.
+3. In **Import via grafana.com**, enter `1860` and click **Load**.
+4. At the bottom under **Prometheus**, select the `prometheus` data source and click **Import**.
+
+### Step 10: Verify Live Cluster Telemetry & Save Defaults
+
+1. Open **Dashboards → Node Exporter Full**.
+2. Confirm the top filter bar displays:
+   - **Datasource**: `prometheus`
+   - **Job**: `node_exporter`
+   - **Nodename**: `storage.param.com`
+   - **Instance**: `192.168.100.20:9100`
+3. Set the time picker (top-right) to **Last 15 minutes** (or **Last 30 minutes**) for high-resolution charts.
+4. Click **Edit** (top-right) → **Save dashboard**, check **Save current variable values as dashboard default**, and save.
