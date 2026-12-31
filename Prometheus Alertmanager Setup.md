@@ -27,7 +27,7 @@ Find `"chat":{"id":<YOUR_CHAT_ID>,...}` in the JSON output and copy the numeric 
 Download `v0.25.0`, extract the archive, and move `alertmanager` and `amtool` to `/usr/local/bin/`:
 
 ```bash
-wget [https://github.com/prometheus/alertmanager/releases/download/v0.25.0/alertmanager-0.25.0.linux-amd64.tar.gz](https://github.com/prometheus/alertmanager/releases/download/v0.25.0/alertmanager-0.25.0.linux-amd64.tar.gz)
+wget https://github.com/prometheus/alertmanager/releases/download/v0.25.0/alertmanager-0.25.0.linux-amd64.tar.gz
 tar -xvzf alertmanager-0.25.0.linux-amd64.tar.gz
 sudo mv alertmanager-0.25.0.linux-amd64/alertmanager /usr/local/bin/
 sudo mv alertmanager-0.25.0.linux-amd64/amtool /usr/local/bin/
